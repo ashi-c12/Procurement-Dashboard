@@ -1,0 +1,425 @@
+# po_generator.py
+from __future__ import annotations
+import os
+import uuid
+import smtplib
+from email import encoders
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+import warnings
+warnings.filterwarnings("ignore")
+
+import pandas as pd
+from dotenv import load_dotenv
+
+# PDF generation
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+# Load env (EMAIL_USER, EMAIL_PASS, etc.)
+BASE_DIR = Path(__file__).resolve().parent
+LOCAL_QUOTATION_FOLDER = BASE_DIR  / "attachments" / "quotation" #os.path.join("attachments", "quotation")
+ENV_PATH = BASE_DIR / "project.env"
+load_dotenv(ENV_PATH)
+
+EMAIL_USER = os.getenv("EMAIL_USER")
+EMAIL_PASS = os.getenv("EMAIL_PASS")
+SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", 587))
+
+HOLD_HOURS = 48  # set to 48 if you want a 48-hour buffer
+
+# === File paths (your simplified paths) ===
+VENDORS_FILE = BASE_DIR / "log_folder\\vendor_winners.xlsx"
+PRIORITY_VENDORS_EXCEL = BASE_DIR / "upload_folder\\priority_vendor.xlsx"
+PO_LOG_XLSX = BASE_DIR / "log_folder\\po_log.xlsx"
+PO_PDF_DIR = BASE_DIR / "po_pdfs"
+
+# === Columns to pick from vendor_winners (all optional; we only keep what exists) ===
+BASE_PICK = [
+    "RFQ ID", "SKU", "Vendor Name", "Vendor ID",
+    "Quantity", "Unit Cost", "Total Value", "timestamp",
+]
+EXTRA_PICK = [
+    # If you already added these to vendor_winners, they’ll be used directly
+    "Description", "Lead Time", "vendor_email_id"
+]
+PICK_COLS = BASE_PICK + EXTRA_PICK
+
+# Output columns for po_log.xlsx
+PO_LOG_COLS = BASE_PICK + [
+    "PO ID", "vendor_email_id", "Lead Time", "action", "po_pdf_path",
+    "po_mailed", "po_mailed_timestamp", "mail_from", "Description"
+]
+
+os.makedirs(PO_PDF_DIR, exist_ok=True)
+
+# ---------------------------
+# Helpers
+# ---------------------------
+def read_vendor_winners(path: str = VENDORS_FILE) -> pd.DataFrame:
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=PICK_COLS)
+    df = pd.read_excel(path)
+    # normalize 'timestamp' if your file saved it as 'Timestamp'
+    if "timestamp" not in df.columns and "Timestamp" in df.columns:
+        df = df.rename(columns={"Timestamp": "timestamp"})
+    # keep only known columns (don’t fail if file has extras)
+    keep = [c for c in PICK_COLS if c in df.columns]
+    return df[keep].copy()
+
+def read_po_log(path_xlsx: str = PO_LOG_XLSX) -> pd.DataFrame:
+    if os.path.exists(path_xlsx):
+        return pd.read_excel(path_xlsx)
+    return pd.DataFrame(columns=PO_LOG_COLS)
+
+def save_po_log(df: pd.DataFrame, path_xlsx: str = PO_LOG_XLSX):
+    for c in PO_LOG_COLS:
+        if c not in df.columns:
+            df[c] = pd.NA
+    df[PO_LOG_COLS].to_excel(path_xlsx, index=False)
+
+def generate_po_id(prefix: str = "PO") -> str:
+    ts = datetime.utcnow().strftime("%Y%m%d")
+    short = uuid.uuid4().hex[:8].upper()
+    return f"{prefix}{ts}-{short}"
+
+def load_priority_vendors(path: str = PRIORITY_VENDORS_EXCEL) -> set:
+    if not os.path.exists(path):
+        return set()
+    try:
+        df = pd.read_excel(path, header=None, names=["vendor"])
+        vendors = (
+            df["vendor"]
+            .dropna()
+            .astype(str)
+            .str.strip()      # ✅ vectorized
+            .str.lower()      # ✅ vectorized
+            .tolist()
+        )
+        return set(vendors)
+    except Exception as e:
+        print(f"[WARN] priority_vendors load failed: {e}")
+        return set()
+
+
+def _fmt_scalar(v):
+    """Clean any Series/NaN into a tidy string for PDF."""
+    if isinstance(v, pd.Series):
+        v = v.iloc[0] if not v.empty else ""
+    if pd.isna(v):
+        return ""
+    return str(v)
+
+def create_po_pdf(record: pd.Series, out_dir: str = PO_PDF_DIR) -> str:
+    po_id = record.get("PO ID") or generate_po_id()
+    filename = f"{po_id}.pdf"
+    path = os.path.join(out_dir, filename)
+
+    c = canvas.Canvas(path, pagesize=A4)
+    width, height = A4
+    margin = 50
+    y = height - margin
+
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(margin, y, f"Purchase Order: {_fmt_scalar(po_id)}")
+    y -= 30
+
+    c.setFont("Helvetica", 10)
+    c.drawString(margin, y, f"Generated on: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC")
+    y -= 25
+
+    fields = [
+        ("PO ID", _fmt_scalar(po_id)),
+        ("RFQ ID", _fmt_scalar(record.get("RFQ ID", ""))),
+        ("SKU", _fmt_scalar(record.get("SKU", ""))),
+        ("Description", _fmt_scalar(record.get("Description", ""))),
+        ("Vendor Name", _fmt_scalar(record.get("Vendor Name", ""))),
+        ("Lead Time", _fmt_scalar(record.get("Lead Time", ""))),
+        ("Quantity", _fmt_scalar(record.get("Quantity", ""))),
+        ("Unit Cost", _fmt_scalar(record.get("Unit Cost", ""))),
+        ("Total Cost (with tax)", _fmt_scalar(record.get("Total Value", ""))),
+    ]
+
+    for k, v in fields:
+        c.setFont("Helvetica-Bold", 10)
+        c.drawString(margin, y, f"{k}:")
+        c.setFont("Helvetica", 10)
+        c.drawString(margin + 130, y, v)
+        y -= 18
+
+    y -= 10
+    c.setFont("Helvetica-Oblique", 9)
+    c.drawString(margin, y, "This is an auto-generated PO. Please contact procurement for queries.")
+    c.showPage()
+    c.save()
+    return path
+
+def send_mail_with_attachment(
+    mail_from: str,
+    mail_to: str,
+    subject: str,
+    body: str,
+    attachment_path: Optional[str] = None,
+    smtp_server: str = SMTP_SERVER,
+    smtp_port: int = SMTP_PORT,
+    username: Optional[str] = EMAIL_USER,
+    password: Optional[str] = EMAIL_PASS,
+) -> bool:
+    if not username or not password:
+        print("❌ SMTP credentials not set; cannot send mail.")
+        return False
+
+    msg = MIMEMultipart()
+    msg["From"] = mail_from or username
+    msg["To"] = mail_to
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain"))
+
+    if attachment_path and os.path.exists(attachment_path):
+        with open(attachment_path, "rb") as f:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", f'attachment; filename="{os.path.basename(attachment_path)}"')
+        msg.attach(part)
+
+    try:
+        server = smtplib.SMTP(smtp_server, smtp_port)
+        server.ehlo()
+        if smtp_port == 587:
+            server.starttls()
+            server.ehlo()
+        server.login(username, password)
+        server.sendmail(mail_from or username, [mail_to], msg.as_string())
+        server.quit()
+        return True
+    except Exception as e:
+        print(f"❌ Failed to send mail to {mail_to}: {e}")
+        return False
+
+# ---------------------------
+# Main process
+# ---------------------------
+def create_and_dispatch_pos(
+    vendors_path: str = VENDORS_FILE,
+    priority_vendors_path: str = PRIORITY_VENDORS_EXCEL,
+    po_log_xlsx: str = PO_LOG_XLSX,
+):
+    # Read winners and existing po_log
+    df_winners = read_vendor_winners(vendors_path)
+    if df_winners.empty:
+        print("No vendor winners found; skipping PO generation.")
+        return
+
+    po_log = read_po_log(po_log_xlsx)
+
+    # Helper to build key for uniqueness
+    def _key_row(r):
+        return f"{str(r.get('RFQ ID',''))}||{str(r.get('SKU',''))}||{str(r.get('Vendor ID', r.get('Vendor Name','')))}"
+
+    # Existing keys present in po_log
+    existing_keys = set()
+    if not po_log.empty:
+        existing_keys = set(po_log.apply(lambda r: _key_row(r), axis=1).tolist())
+
+    # Mark keys on winners
+    df_winners["_key"] = df_winners.apply(lambda r: _key_row(r), axis=1)
+
+    # 1) New winners (not present in po_log) --> need new po_log rows
+    new_winner_rows = df_winners[~df_winners["_key"].isin(existing_keys)].copy()
+
+    # 2) Existing po_log rows that are Approved but missing PDF (we should create PDF for them)
+    approved_pending_rows = pd.DataFrame()
+    if not po_log.empty:
+        def _norm_action(x):
+            if pd.isna(x): return ""
+            return str(x).strip().lower()
+        mask_action_approved = po_log["action"].apply(_norm_action) == "approved"
+
+        def _pdf_missing(x):
+            if pd.isna(x): return True
+            if isinstance(x, str) and x.strip() == "": return True
+            try:
+                return not os.path.exists(str(x))
+            except Exception:
+                return True
+        mask_pdf_missing = po_log["po_pdf_path"].apply(_pdf_missing) if "po_pdf_path" in po_log.columns else pd.Series([True]*len(po_log))
+        approved_pending_rows = po_log[mask_action_approved & mask_pdf_missing].copy()
+
+    # Load priority vendors
+    priority_vendors = load_priority_vendors(priority_vendors_path)
+
+    # Build new po rows for the new winners, using fields only from vendor_winners
+    out_rows = []
+    for _, r in new_winner_rows.iterrows():
+        row = {}
+        # copy everything we know from vendor_winners (only columns that exist)
+        for c in PICK_COLS:
+            if c in new_winner_rows.columns:
+                row[c] = r.get(c, pd.NA)
+        # Generate PO ID for new rows
+        row["PO ID"] = generate_po_id()
+
+        vendor_name = str(r.get("Vendor Name", "")).strip().lower()
+
+        # preserve manual "Approved" from po_log if already exists for this combo
+        existing_action = None
+        if not po_log.empty:
+            match = po_log[
+                (po_log.get("RFQ ID") == r.get("RFQ ID")) &
+                (po_log.get("SKU") == r.get("SKU")) &
+                (po_log.get("Vendor Name") == r.get("Vendor Name"))
+            ]
+            if not match.empty:
+                existing_action = match.iloc[0].get("action")
+
+        # Determine action
+        if vendor_name and vendor_name in priority_vendors:
+            row["action"] = "Auto Approved"
+        elif existing_action and str(existing_action).strip().lower() == "approved":
+            row["action"] = "Approved"
+        else:
+            row["action"] = pd.NA
+
+        row["po_pdf_path"] = pd.NA
+        row["po_mailed"] = False
+        row["po_mailed_timestamp"] = pd.NA
+        row["mail_from"] = EMAIL_USER
+        out_rows.append(row)
+
+    new_po_df = pd.DataFrame(out_rows) if out_rows else pd.DataFrame(columns=PO_LOG_COLS)
+
+    # For approved_pending_rows: refresh missing descriptive fields FROM vendor_winners (not quotation_summary)
+    refreshed_approved_rows = []
+    if not approved_pending_rows.empty and not df_winners.empty:
+        for _, r in approved_pending_rows.iterrows():
+            row = r.to_dict()
+            # find a matching winner row to pull details from
+            mask = (
+                (df_winners.get("RFQ ID") == r.get("RFQ ID")) &
+                (df_winners.get("SKU") == r.get("SKU")) &
+                (df_winners.get("Vendor Name") == r.get("Vendor Name"))
+            )
+            matched = df_winners[mask]
+            if not matched.empty:
+                m = matched.iloc[0]
+                for col in ["vendor_email_id", "Lead Time", "Description", "Dispatch Mode", "Warranty", "Shipping Cost", "Total Cost with Tax"]:
+                    if col in df_winners.columns and (col not in row or pd.isna(row.get(col))):
+                        row[col] = m.get(col, row.get(col, pd.NA))
+            refreshed_approved_rows.append(row)
+
+    approved_pending_df = pd.DataFrame(refreshed_approved_rows) if refreshed_approved_rows else pd.DataFrame(columns=PO_LOG_COLS)
+
+    # Combine existing po_log, new_po_df and approved_pending_df
+    po_log_updated = po_log.copy() if not po_log.empty else pd.DataFrame(columns=PO_LOG_COLS)
+
+    if not new_po_df.empty:
+        for c in PO_LOG_COLS:
+            if c not in new_po_df.columns:
+                new_po_df[c] = pd.NA
+        po_log_updated = pd.concat([po_log_updated, new_po_df[PO_LOG_COLS]], ignore_index=True, sort=False).fillna(pd.NA)
+
+    if not approved_pending_df.empty:
+        for _, r in approved_pending_df.iterrows():
+            po_id = r.get("PO ID")
+            matched_idx = None
+            if po_id and po_id in po_log_updated.get("PO ID", pd.Series([], dtype=object)).values:
+                matched_idx = po_log_updated.index[po_log_updated["PO ID"] == po_id].tolist()
+            else:
+                cond = (
+                    (po_log_updated.get("RFQ ID") == r.get("RFQ ID")) &
+                    (po_log_updated.get("SKU") == r.get("SKU")) &
+                    (po_log_updated.get("Vendor Name") == r.get("Vendor Name"))
+                )
+                matched_idx = po_log_updated.index[cond].tolist()
+
+            if matched_idx:
+                idx = matched_idx[0]
+                for col in ["vendor_email_id", "Lead Time", "Description", "Dispatch Mode", "Warranty", "Shipping Cost", "Total Cost with Tax"]:
+                    val = r.get(col)
+                    if col in PO_LOG_COLS and pd.notna(val):
+                        po_log_updated.at[idx, col] = val
+                po_log_updated.at[idx, "action"] = "Approved"
+            else:
+                temp = {c: r.get(c, pd.NA) for c in PO_LOG_COLS}
+                po_log_updated = pd.concat([po_log_updated, pd.DataFrame([temp])], ignore_index=True, sort=False)
+
+    # --- Create PDFs for rows that are Auto Approved or Approved and missing PDF ---
+    for idx, r in po_log_updated.iterrows():
+        try:
+            action_norm = str(r.get("action", "")).strip().lower() if pd.notna(r.get("action")) else ""
+            po_pdf_path = r.get("po_pdf_path", pd.NA)
+            pdf_exists = bool(isinstance(po_pdf_path, str) and po_pdf_path.strip() and os.path.exists(po_pdf_path))
+
+            if action_norm in {"auto approved", "approved"} and not pdf_exists:
+                if pd.isna(r.get("PO ID")):
+                    po_log_updated.at[idx, "PO ID"] = generate_po_id()
+                pdf_path = create_po_pdf(po_log_updated.loc[idx])
+                po_log_updated.at[idx, "po_pdf_path"] = pdf_path
+                print(f"Created PO PDF for {po_log_updated.at[idx, 'PO ID']} -> {pdf_path}")
+        except Exception as e:
+            print(f"Error while creating PDF for row {idx} (PO ID={r.get('PO ID')}): {e}")
+
+    # --- Email dispatch (no delay; send when action ready & we have email & pdf) ---
+    now = datetime.utcnow()
+    for idx, r in po_log_updated.iterrows():
+        try:
+            mailed = bool(r.get("po_mailed", False))
+            po_pdf = r.get("po_pdf_path", pd.NA)
+            action = str(r.get("action", "")).strip()
+            email_to = r.get("vendor_email_id")
+            ts_raw = r.get("timestamp")
+
+            if mailed:
+                continue
+            if action not in {"Auto Approved", "Approved"}:
+                continue
+            if not email_to or pd.isna(email_to):
+                print(f"Skipping send for {r.get('PO ID')}: no recipient email_id.")
+                continue
+            if pd.isna(po_pdf) or not os.path.exists(po_pdf):
+                print(f"Skipping send for {r.get('PO ID')}: missing PDF {po_pdf}.")
+                continue
+
+            # optional: require timestamp present and not in the future
+            if pd.notna(ts_raw):
+                ts = pd.to_datetime(ts_raw)
+                if getattr(ts, "tzinfo", None) is not None:
+                    ts = ts.tz_convert("UTC").tz_localize(None)
+                if now < (ts + timedelta(hours=HOLD_HOURS)):
+                    continue
+
+
+            subject = f"Purchase Order {r.get('PO ID')}"
+            body = (
+                f"Dear Vendor,\n\nPlease find attached Purchase Order {r.get('PO ID')} "
+                f"for RFQ {r.get('RFQ ID')}.\n\nRegards,\nProcurement"
+            )
+            sent = send_mail_with_attachment(
+                mail_from=EMAIL_USER,
+                # mail_to=str(email_to),  # <-- use the vendor email now
+                mail_to="projectsinnodatatics@gmail.com",  # (keep for testing if you want)
+                subject=subject,
+                body=body,
+                attachment_path=po_pdf
+            )
+            if sent:
+                po_log_updated.at[idx, "po_mailed"] = True
+                po_log_updated.at[idx, "po_mailed_timestamp"] = datetime.utcnow().isoformat()
+                print(f"Sent PO {r.get('PO ID')} to {email_to}")
+            else:
+                print(f"Failed to send PO {r.get('PO ID')} to {email_to}")
+        except Exception as e:
+            print(f"Error processing mailing for row {idx}: {e}")
+
+    # Final save
+    save_po_log(po_log_updated, po_log_xlsx)
+    print(f"PO log updated and saved to {po_log_xlsx}")
+
+if __name__ == "__main__":
+    create_and_dispatch_pos()

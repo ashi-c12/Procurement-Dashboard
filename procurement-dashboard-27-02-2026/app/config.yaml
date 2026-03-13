@@ -1,0 +1,25 @@
+# Core settings you can tweak without touching code
+paths:
+history_xlsx: "app/data/History.xlsx" # input file you replace monthly
+output_csv: "outputs/forecasts_latest.csv"
+# paths:
+#   history_xlsx: "data/History.xlsx"     # ← point to the real file
+#   output_csv: "outputs/forecasts_latest.csv"
+
+horizon_months: 3 # forecast horizon for next 3 months
+min_months_required: 13 # skip SKUs below this
+drop_last_months: 2 # holdout while selecting (12–12 / 18–6 / 20–4)
+null_share_threshold: 0.50 # skip SKUs with >50% zeros over 26m
+
+
+# rolling window setups: (train, test) after dropping last K months
+setups:
+- [12, 12]
+- [18, 6]
+- [20, 4]
+
+
+intermittent:
+alpha_grid_croston: [0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.4,0.45,0.5]
+tsb_alpha_d: [0.1,0.2,0.3,0.5]
+tsb_alpha_p: [0.05,0.1,0.2,0.3]

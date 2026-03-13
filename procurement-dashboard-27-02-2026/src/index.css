@@ -1,0 +1,97 @@
+
+/* index.css — base + component helpers */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* --------- Base polish --------- */
+@layer base {
+  html, body { @apply text-ink bg-[#f6f8fb]; }
+  *:focus-visible { @apply outline-none ring-2 ring-offset-2 ring-brand-300 ring-offset-transparent; }
+}
+
+/* --------- Reusable components --------- */
+@layer components {
+  /* Cards */
+  .card        { @apply rounded-2xl border border-line bg-card shadow-card; }
+  .card-soft   { @apply rounded-2xl border border-line bg-card/60 backdrop-blur; }
+  .card-head   { @apply border-b border-line/70 px-5 py-3 text-sm font-semibold text-ink; }
+  .card-body   { @apply p-5; }
+
+  /* Buttons */
+  .btn         { @apply inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium border border-transparent transition; }
+  .btn-primary { @apply btn bg-brand-600 text-white hover:bg-brand-700 shadow-sm; }
+  .btn-ghost   { @apply btn bg-white border-line hover:bg-gray-50; }
+  .btn-chip    { @apply inline-flex items-center rounded-full px-2.5 py-1 text-xs border border-line bg-white hover:bg-gray-50; }
+
+  /* Tabs */
+  .tabs        { @apply flex gap-1 border-b border-line bg-card/70 rounded-t-2xl px-2; }
+  .tab-btn     { @apply px-4 py-2 text-sm font-medium rounded-t-xl text-gray-600 hover:text-gray-900; }
+  .tab-active  { @apply bg-white border-x border-t -mb-px text-ink; }
+
+  /* KPIs */
+  .kpi { @apply card p-5; }
+  .kpi-label { @apply text-xs uppercase tracking-wide text-gray-500; }
+  .kpi-value { @apply text-3xl font-bold text-ink; }
+
+  /* Tables */
+  .table-pro thead { @apply bg-gray-50 text-xs uppercase text-gray-600; }
+  .table-pro th { @apply p-2 text-left font-semibold; }
+  .table-pro td { @apply p-2; }
+  .table-pro tbody tr:nth-child(even) { @apply bg-gray-50/60; }
+  .table-pro { @apply min-w-full text-sm; }
+
+  /* Badges */
+  .badge      { @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium; }
+  .badge-ok   { @apply bg-green-100 text-green-700; }
+  .badge-warn { @apply bg-amber-100 text-amber-700; }
+
+  /* Inputs */
+  .input      { @apply border border-line rounded-md px-2 py-1 bg-white text-sm focus:border-brand-400 focus:ring-0; }
+  .select     { @apply input pr-7; }
+
+  /* Small gradient section header */
+  .section-head {
+    @apply text-sm font-medium px-4 py-2 rounded-lg;
+    background: linear-gradient(180deg, rgba(124,144,255,.08), rgba(124,144,255,0));
+  }
+}
+
+/* --------- Nice scrollbars (WebKit) --------- */
+::-webkit-scrollbar { height: 10px; width: 10px; }
+::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 10px; }
+::-webkit-scrollbar-thumb:hover { background: #bfc5ce; }
+
+/* === Sponsor theme additions === */
+@layer base {
+  body { @apply bg-[#f7f9fc] text-gray-800; }
+  h1,h2,h3,h4 { @apply font-semibold text-gray-900; }
+}
+
+@layer components {
+  /* Panel used for filters */
+  .filter-panel { @apply rounded-2xl bg-gradient-to-b from-white to-gray-50 border border-gray-200 p-5 shadow-sm; }
+
+  /* KPI tile */
+  .kpi-card { @apply p-5 rounded-2xl border bg-white shadow-sm transition hover:shadow-md; }
+
+  /* Consistent select look (MultiSelect and native <select/>) */
+  .select { @apply w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm
+                    focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500;
+  }
+}
+
+/* Sidebar footer slide-in animation */
+@keyframes sidebar-slide-in {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+.sidebar-footer-slide {
+  animation: sidebar-slide-in 1s ease-out forwards;
+}
